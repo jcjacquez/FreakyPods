@@ -20,10 +20,13 @@
 //!
 //! Battery nibbles are 0..=10 (×10 %), 0xF = not available.
 //!
-//! Status byte (bit 0x20 = "the pod broadcasting is the left one"):
-//! the battery nibble order and the charging bits are mirrored on it.
-//! Fields marked UNVERIFIED come from community notes and should be confirmed
-//! with `freakypods --dump` against real hardware before being trusted.
+//! The protocol has no "left" and "right", only the bud that is broadcasting
+//! and the other one. Status bit 0x20 says the broadcaster is the left bud.
+//! The broadcaster is the LOW battery nibble, charging bit 0x1 and in-ear bit
+//! 0x02; the other bud is the HIGH nibble, charging bit 0x2 and in-ear bit 0x08.
+//!
+//! These field meanings were cross-checked against AirPodsDesktop's
+//! `AppleCP.h` (facts only, no code copied).
 
 use crate::model::Model;
 
@@ -44,11 +47,9 @@ pub struct PodsStatus {
     pub left: Option<Battery>,
     pub right: Option<Battery>,
     pub case: Option<Battery>,
-    /// UNVERIFIED bit mapping.
     pub left_in_ear: bool,
-    /// UNVERIFIED bit mapping.
     pub right_in_ear: bool,
-    /// UNVERIFIED bit mapping. Only meaningful while a pod is in the case.
+    /// Only meaningful while a pod is in the case.
     pub lid_open: bool,
     /// True if the left pod sent this advertisement.
     pub broadcaster_is_left: bool,
@@ -109,11 +110,11 @@ pub fn parse_proximity_pairing(data: &[u8]) -> Result<PodsStatus, ParseError> {
     let lid = data[8];
 
     let broadcaster_is_left = status & 0x20 != 0;
-    // When the left pod broadcasts, the high nibble is left; otherwise mirrored.
+    // Low nibble = the broadcasting pod, high nibble = the other one.
     let (left_n, right_n) = if broadcaster_is_left {
-        (pods >> 4, pods & 0x0F)
-    } else {
         (pods & 0x0F, pods >> 4)
+    } else {
+        (pods >> 4, pods & 0x0F)
     };
     let (left_chg, right_chg) = if broadcaster_is_left {
         (charge & 0b0001 != 0, charge & 0b0010 != 0)
@@ -122,7 +123,7 @@ pub fn parse_proximity_pairing(data: &[u8]) -> Result<PodsStatus, ParseError> {
     };
     let case_chg = charge & 0b0100 != 0;
 
-    // UNVERIFIED: 0x02 = this pod in ear, 0x08 = other pod in ear.
+    // 0x02 = this pod in ear, 0x08 = other pod in ear.
     let this_in_ear = status & 0x02 != 0;
     let other_in_ear = status & 0x08 != 0;
     let (left_in_ear, right_in_ear) = if broadcaster_is_left {
@@ -130,9 +131,13 @@ pub fn parse_proximity_pairing(data: &[u8]) -> Result<PodsStatus, ParseError> {
     } else {
         (other_in_ear, this_in_ear)
     };
+    // A charging pod is in the case; its in-ear bit can be set anyway.
+    let (left_in_ear, right_in_ear) = (left_in_ear && !left_chg, right_in_ear && !right_chg);
 
     let (left, right, case) = if model.is_single_battery() {
-        (battery(left_n, left_chg), None, None)
+        // Headphones: the broadcaster's slot, or the other if that is empty.
+        let own = battery(pods & 0x0F, charge & 0b0001 != 0);
+        (own.or_else(|| battery(pods >> 4, charge & 0b0010 != 0)), None, None)
     } else {
         (
             battery(left_n, left_chg),
@@ -169,8 +174,8 @@ mod tests {
     #[test]
     fn real_capture_airpods_pro_worn() {
         let raw = [
-            0x07, 0x19, 0x01, 0x27, 0x20, 0x0B, 0x77, 0x8F, 0x11, 0x00, 0x05, 0x54, 0xA0, 0xFE, 0x03, 0xFA,
-            0xEB, 0x43, 0xA7, 0x46, 0x27, 0xFF, 0xF2, 0x5B, 0xC0, 0xE2, 0xD1,
+            0x07, 0x19, 0x01, 0x27, 0x20, 0x0B, 0x77, 0x8F, 0x11, 0x00, 0x05, //
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // encrypted block, blanked: may identify the owner
         ];
         let s = parse_proximity_pairing(&raw).unwrap();
         assert_eq!(s.model, Model::AirPodsPro3);
@@ -188,25 +193,25 @@ mod tests {
     }
 
     #[test]
-    fn left_broadcaster_keeps_nibble_order() {
-        // Pro, left broadcasting, L=80% R=60%, case 50% charging, left charging.
+    fn left_broadcaster_is_low_nibble() {
+        // Pro, left broadcasting: low nibble = left 60%, high = right 80%.
         let s = parse_proximity_pairing(&payload([0x0E, 0x20], 0x20, 0x86, 0x45, 0x08)).unwrap();
         assert_eq!(s.model, Model::AirPodsPro);
         assert!(s.broadcaster_is_left);
-        assert_eq!(s.left, Some(Battery { percent: 80, charging: false }));
-        assert_eq!(s.right, Some(Battery { percent: 60, charging: false }));
+        assert_eq!(s.left, Some(Battery { percent: 60, charging: false }));
+        assert_eq!(s.right, Some(Battery { percent: 80, charging: false }));
         assert_eq!(s.case, Some(Battery { percent: 50, charging: true }));
         assert!(!s.lid_open);
     }
 
     #[test]
-    fn right_broadcaster_mirrors_nibbles_and_charging() {
-        // Right broadcasting: high nibble is right. Charge bit 0b0001 = right.
+    fn right_broadcaster_is_low_nibble() {
+        // Right broadcasting: low nibble and charge bit 0b0001 are both right.
         let s = parse_proximity_pairing(&payload([0x14, 0x20], 0x00, 0x86, 0x1A, 0x00)).unwrap();
         assert_eq!(s.model, Model::AirPodsPro2);
         assert!(!s.broadcaster_is_left);
-        assert_eq!(s.left, Some(Battery { percent: 60, charging: false }));
-        assert_eq!(s.right, Some(Battery { percent: 80, charging: true }));
+        assert_eq!(s.left, Some(Battery { percent: 80, charging: false }));
+        assert_eq!(s.right, Some(Battery { percent: 60, charging: true }));
         assert_eq!(s.case, Some(Battery { percent: 100, charging: false }));
         assert!(s.lid_open);
     }
@@ -214,8 +219,8 @@ mod tests {
     #[test]
     fn unavailable_nibbles_are_none() {
         let s = parse_proximity_pairing(&payload([0x0E, 0x20], 0x20, 0xF7, 0x0F, 0x00)).unwrap();
-        assert_eq!(s.left, None);
-        assert_eq!(s.right.map(|b| b.percent), Some(70));
+        assert_eq!(s.left.map(|b| b.percent), Some(70));
+        assert_eq!(s.right, None);
         assert_eq!(s.case, None);
         assert_eq!(s.lowest_bud(), Some(70));
     }
@@ -229,12 +234,22 @@ mod tests {
     }
 
     #[test]
+    fn charging_pod_is_never_in_ear() {
+        // Left broadcasting, both in-ear bits set, but left is charging.
+        let s = parse_proximity_pairing(&payload([0x0E, 0x20], 0x20 | 0x0A, 0x55, 0x15, 0)).unwrap();
+        assert!(!s.left_in_ear && s.right_in_ear);
+    }
+
+    #[test]
     fn max_has_single_battery() {
-        let s = parse_proximity_pairing(&payload([0x0A, 0x20], 0x20, 0x90, 0x00, 0)).unwrap();
-        assert_eq!(s.model, Model::AirPodsMax);
-        assert_eq!(s.left.map(|b| b.percent), Some(90));
-        assert_eq!(s.right, None);
-        assert_eq!(s.case, None);
+        // Whichever slot is filled, and whichever side claims to broadcast.
+        for (status, pods) in [(0x20, 0xF9), (0x20, 0x9F), (0x00, 0xF9), (0x00, 0x9F)] {
+            let s = parse_proximity_pairing(&payload([0x0A, 0x20], status, pods, 0x00, 0)).unwrap();
+            assert_eq!(s.model, Model::AirPodsMax);
+            assert_eq!(s.left.map(|b| b.percent), Some(90));
+            assert_eq!(s.right, None);
+            assert_eq!(s.case, None);
+        }
     }
 
     #[test]

@@ -29,18 +29,14 @@ impl Model {
             0x2002 => Self::AirPods1,
             0x200F => Self::AirPods2,
             0x2013 => Self::AirPods3,
-            // UNVERIFIED: the AirPods 4 and Max (USB-C) IDs are from less
-            // well-established sources; confirm with `freakypods --dump`.
             0x2019 => Self::AirPods4,
             0x201B => Self::AirPods4Anc,
             0x200E => Self::AirPodsPro,
             0x2014 => Self::AirPodsPro2,
             0x2024 => Self::AirPodsPro2UsbC,
-            // UNVERIFIED name: 0x2027 was captured from real AirPods Pro in
-            // 2026-12 and is not in older tables, so it is assumed to be Pro 3.
             0x2027 => Self::AirPodsPro3,
             0x200A => Self::AirPodsMax,
-            0x201F => Self::AirPodsMaxUsbC,
+            0x201F | 0x202D => Self::AirPodsMaxUsbC,
             0x200B => Self::PowerbeatsPro,
             0x2012 => Self::BeatsFitPro,
             other => Self::Unknown(other),
