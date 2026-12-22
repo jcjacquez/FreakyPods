@@ -2,3 +2,5 @@
 
 pub mod ble;
 pub mod icon;
+pub mod popup;
+pub mod toast;

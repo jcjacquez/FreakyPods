@@ -4,10 +4,12 @@
 //! bytes of an Apple (company ID `0x004C`) manufacturer-data section, and we
 //! turn them into a [`PodsStatus`].
 
+pub mod alerts;
 pub mod model;
 pub mod proximity;
 pub mod tracker;
 
+pub use alerts::{LidWatcher, LowBatteryAlert, LowBatteryWatcher};
 pub use model::Model;
 pub use proximity::{Battery, PodsStatus, parse_proximity_pairing};
 pub use tracker::Tracker;

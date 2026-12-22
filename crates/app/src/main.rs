@@ -1,16 +1,23 @@
 //! FreakyPods tray app: shows AirPods battery from BLE advertisements.
+//!
+//! `freakypods --demo` replays a scripted sequence instead of scanning
+//! (case opens, buds go in, battery drains) to test the popup and toasts.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use freakypods::ble::{ScanEvent, Scanner};
-use freakypods::icon;
+use freakypods::popup::Popup;
+use freakypods::{icon, toast};
 use freakypods_core::tracker::TrackerConfig;
-use freakypods_core::{Battery, PodsStatus, Tracker, parse_proximity_pairing};
-use tao::event::{Event, StartCause};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use freakypods_core::{
+    Battery, LidWatcher, LowBatteryAlert, LowBatteryWatcher, Model, PodsStatus, Tracker, parse_proximity_pairing,
+};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug)]
 enum AppEvent {
@@ -18,6 +25,7 @@ enum AppEvent {
     ScannerStopped(String),
     Tick,
     Menu(MenuEvent),
+    TrayLeftClick,
 }
 
 struct Ui {
@@ -26,6 +34,7 @@ struct Ui {
     left: MenuItem,
     right: MenuItem,
     case: MenuItem,
+    open: MenuItem,
     quit: MenuItem,
 }
 
@@ -35,6 +44,7 @@ impl Ui {
         let left = MenuItem::new("Left: –", false, None);
         let right = MenuItem::new("Right: –", false, None);
         let case = MenuItem::new("Case: –", false, None);
+        let open = MenuItem::new("Show battery", true, None);
         let quit = MenuItem::new("Quit FreakyPods", true, None);
 
         let menu = Menu::new();
@@ -45,26 +55,29 @@ impl Ui {
             &right,
             &case,
             &PredefinedMenuItem::separator(),
+            &open,
             &quit,
         ])
         .expect("build tray menu");
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // Left click opens the popup; right click opens the menu.
+            .with_menu_on_left_click(false)
             .with_tooltip("FreakyPods: looking for AirPods")
             .with_icon(make_icon(None))
             .build()
             .expect("create tray icon");
 
-        Ui { tray, title, left, right, case, quit }
+        Ui { tray, title, left, right, case, open, quit }
     }
 
     fn show(&self, status: Option<&PodsStatus>) {
         let Some(s) = status else {
             self.title.set_text("Looking for AirPods…");
-            for item in [&self.left, &self.right, &self.case] {
-                item.set_text(format!("{}: –", label_of(item)));
-            }
+            self.left.set_text("Left: –");
+            self.right.set_text("Right: –");
+            self.case.set_text("Case: –");
             let _ = self.tray.set_tooltip(Some("FreakyPods: looking for AirPods"));
             let _ = self.tray.set_icon(Some(make_icon(None)));
             return;
@@ -97,10 +110,6 @@ impl Ui {
     }
 }
 
-fn label_of(item: &MenuItem) -> String {
-    item.text().split(':').next().unwrap_or_default().to_owned()
-}
-
 fn fmt_battery(b: Option<Battery>, in_ear: bool) -> String {
     match b {
         None => "–".to_owned(),
@@ -121,28 +130,109 @@ fn make_icon(percent: Option<u8>) -> Icon {
     Icon::from_rgba(icon::battery_rgba(percent), icon::SIZE, icon::SIZE).expect("icon pixels")
 }
 
+fn low_battery_toast(status: &PodsStatus, alert: &LowBatteryAlert) {
+    let title = format!("{} battery low", status.model.display_name());
+    let body = if status.model.is_single_battery() {
+        format!("{}% left.", alert.percent)
+    } else {
+        format!(
+            "Left {} · Right {}. Put them in the case soon.",
+            fmt_battery(status.left, false),
+            fmt_battery(status.right, false)
+        )
+    };
+    match toast::show(&title, &body) {
+        Ok(()) => eprintln!("toast shown: {title}: {body}"),
+        Err(e) => eprintln!("toast failed: {e}"),
+    }
+}
+
+/// Wrap a proxy so it can live in the `Send + Sync` handlers tray-icon wants.
+fn shared(proxy: EventLoopProxy<AppEvent>) -> Arc<Mutex<EventLoopProxy<AppEvent>>> {
+    Arc::new(Mutex::new(proxy))
+}
+
+/// Scripted statuses for `--demo`: (seconds from start, status).
+fn demo_script() -> Vec<(u64, PodsStatus)> {
+    let b = |percent, charging| Some(Battery { percent, charging });
+    let base = PodsStatus {
+        model: Model::AirPodsPro3,
+        left: b(90, true),
+        right: b(90, true),
+        case: b(80, false),
+        left_in_ear: false,
+        right_in_ear: false,
+        lid_open: false,
+        broadcaster_is_left: true,
+        color: 0,
+    };
+    let worn = |l, r| PodsStatus {
+        left: b(l, false),
+        right: b(r, false),
+        case: None,
+        left_in_ear: true,
+        right_in_ear: true,
+        ..base.clone()
+    };
+    vec![
+        (1, base.clone()),
+        (2, PodsStatus { lid_open: true, ..base.clone() }), // popup
+        (10, worn(60, 50)),
+        (13, worn(30, 40)),
+        (16, worn(20, 30)), // toast: 20 %
+        (22, worn(10, 20)), // toast: 10 %
+    ]
+}
+
 fn main() {
+    let demo = std::env::args().any(|a| a == "--demo");
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
 
-    let proxy = event_loop.create_proxy();
-    let proxy = std::sync::Mutex::new(proxy);
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+    match toast::register().and_then(|()| toast::setting()) {
+        Ok(setting) => eprintln!("notifications: {setting:?}"),
+        Err(e) => eprintln!("could not register for notifications: {e}"),
+    }
+
+    let proxy = shared(event_loop.create_proxy());
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         if let Ok(p) = proxy.lock() {
             let _ = p.send_event(AppEvent::Menu(e));
         }
     })));
 
-    let proxy = event_loop.create_proxy();
-    let scanner = Scanner::start(move |event| match event {
-        ScanEvent::Advert(ad) => {
-            if let Ok(status) = parse_proximity_pairing(&ad.data) {
-                let _ = proxy.send_event(AppEvent::Pods(status, ad.rssi));
+    let proxy = shared(event_loop.create_proxy());
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            if let Ok(p) = proxy.lock() {
+                let _ = p.send_event(AppEvent::TrayLeftClick);
             }
         }
-        ScanEvent::Stopped(reason) => {
-            let _ = proxy.send_event(AppEvent::ScannerStopped(reason));
-        }
-    });
+    }));
+
+    let proxy = event_loop.create_proxy();
+    let scanner = if demo {
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            for (at, status) in demo_script() {
+                std::thread::sleep(Duration::from_secs(at).saturating_sub(start.elapsed()));
+                if proxy.send_event(AppEvent::Pods(status, -40)).is_err() {
+                    return;
+                }
+            }
+        });
+        None
+    } else {
+        Some(Scanner::start(move |event| match event {
+            ScanEvent::Advert(ad) => {
+                if let Ok(status) = parse_proximity_pairing(&ad.data) {
+                    let _ = proxy.send_event(AppEvent::Pods(status, ad.rssi));
+                }
+            }
+            ScanEvent::Stopped(reason) => {
+                let _ = proxy.send_event(AppEvent::ScannerStopped(reason));
+            }
+        }))
+    };
 
     // Expire AirPods that went out of range or back in the closed case.
     let proxy = event_loop.create_proxy();
@@ -152,12 +242,18 @@ fn main() {
         }
     });
 
-    let mut tracker = Tracker::new(TrackerConfig::default());
+    let mut tracker = Tracker::new(TrackerConfig {
+        // The demo's statuses stop arriving after the script ends.
+        stale_after: if demo { Duration::from_secs(3600) } else { TrackerConfig::default().stale_after },
+        ..TrackerConfig::default()
+    });
+    let mut lid = LidWatcher::default();
+    let mut low = LowBatteryWatcher::default();
     let mut ui: Option<Ui> = None;
-    let mut scanner = Some(scanner);
+    let mut popup: Option<Popup> = None;
+    let mut scanner = scanner;
 
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+    event_loop.run(move |event, target, control_flow| {
         match event {
             // Build the tray once the loop is running (required on macOS,
             // harmless on Windows, keeps the code portable).
@@ -167,11 +263,30 @@ fn main() {
                     built.title.set_text(format!("Bluetooth unavailable: {e}"));
                 }
                 ui = Some(built);
+                match Popup::new(target) {
+                    Ok(p) => popup = Some(p),
+                    Err(e) => eprintln!("could not create popup: {e}"),
+                }
+            }
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                if let Some(p) = &mut popup {
+                    p.tick(Instant::now());
+                }
             }
             Event::UserEvent(AppEvent::Pods(status, rssi)) => {
                 if tracker.observe(status, rssi, Instant::now()) {
+                    let current = tracker.current();
                     if let Some(ui) = &ui {
-                        ui.show(tracker.current());
+                        ui.show(current);
+                    }
+                    if let Some(p) = &mut popup {
+                        p.set_status(current);
+                        if lid.update(current) {
+                            p.show_passive();
+                        }
+                    }
+                    if let (Some(s), Some(alert)) = (current, low.update(current)) {
+                        low_battery_toast(s, &alert);
                     }
                 }
             }
@@ -180,6 +295,10 @@ fn main() {
                     if let Some(ui) = &ui {
                         ui.show(None);
                     }
+                    if let Some(p) = &mut popup {
+                        p.set_status(None);
+                    }
+                    lid.update(None);
                 }
             }
             Event::UserEvent(AppEvent::ScannerStopped(reason)) => {
@@ -188,14 +307,51 @@ fn main() {
                     ui.title.set_text(format!("Bluetooth scan stopped: {reason}"));
                 }
             }
+            Event::UserEvent(AppEvent::TrayLeftClick) => {
+                if let Some(p) = &mut popup {
+                    p.toggle_from_tray();
+                }
+            }
             Event::UserEvent(AppEvent::Menu(e)) => {
-                if ui.as_ref().is_some_and(|ui| e.id == *ui.quit.id()) {
-                    scanner.take();
-                    ui.take();
-                    *control_flow = ControlFlow::Exit;
+                if let Some(u) = &ui {
+                    if e.id == *u.open.id() {
+                        if let Some(p) = &mut popup {
+                            p.hide();
+                            p.toggle_from_tray();
+                        }
+                    } else if e.id == *u.quit.id() {
+                        scanner.take();
+                        popup.take();
+                        ui.take();
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                }
+            }
+            Event::RedrawRequested(id) => {
+                if let Some(p) = popup.as_ref().filter(|p| p.window_id() == id) {
+                    p.paint();
+                }
+            }
+            Event::WindowEvent { window_id, event, .. } => {
+                if let Some(p) = popup.as_mut().filter(|p| p.window_id() == window_id) {
+                    match event {
+                        WindowEvent::Focused(false) => p.hide(),
+                        WindowEvent::MouseInput { .. } => p.hide(),
+                        WindowEvent::CursorEntered { .. } => p.cursor_entered(),
+                        WindowEvent::CursorLeft { .. } => p.cursor_left(),
+                        // Never let Alt+F4 destroy the popup; just hide it.
+                        WindowEvent::CloseRequested => p.hide(),
+                        _ => {}
+                    }
                 }
             }
             _ => {}
         }
+
+        *control_flow = match popup.as_ref().and_then(Popup::deadline) {
+            Some(t) => ControlFlow::WaitUntil(t),
+            None => ControlFlow::Wait,
+        };
     });
 }

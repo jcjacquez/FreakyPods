@@ -11,6 +11,7 @@ here only to say which devices this works with.*
 
 ```powershell
 cargo run --release --bin freakypods        # tray app
+cargo run --bin freakypods -- --demo        # scripted popup + low-battery toasts, no AirPods needed
 cargo run --bin freakypods-dump             # raw + parsed advertisements
 cargo run --bin freakypods-dump -- --all    # every Apple Continuity message
 cargo test
@@ -24,7 +25,10 @@ Needs Windows 10 1803+ with a Bluetooth LE adapter, and Rust (MSVC toolchain).
 |---|---|
 | `crates/core` | Platform-independent: proximity-pairing parser, model table, device tracker. Unit-tested. |
 | `crates/app/src/ble.rs` | WinRT `BluetoothLEAdvertisementWatcher` wrapper |
-| `crates/app/src/main.rs` | Tray icon + menu (tao + tray-icon) |
+| `crates/core/src/alerts.rs` | When to pop up (lid opened) and when to warn (20 %, then 10 %). Unit-tested. |
+| `crates/app/src/main.rs` | Tray icon + menu (tao + tray-icon), event loop, `--demo` |
+| `crates/app/src/popup.rs` | Battery popup window, drawn with GDI |
+| `crates/app/src/toast.rs` | Windows toast notifications (per-user AUMID registration) |
 | `crates/app/src/bin/freakypods-dump.rs` | Debug tool for verifying the protocol against real hardware |
 
 ## How it works
@@ -39,10 +43,22 @@ Broadcasts use rotating random addresses, so `Tracker` picks your device by
 signal strength and sticks to it. Exact identity (and 1 % battery from the
 encrypted block) needs keys obtained over AAP, which is phase 3.
 
+## Popup and notifications
+
+- **Left-click** the tray icon to show or hide the popup; right-click for the menu.
+- The popup also appears, without taking focus, when you **open the case** with
+  the buds inside. It hides after 8 s, or 3 s after the mouse leaves it.
+- A **toast** warns when the lowest bud that is not charging reaches 20 %, and
+  again at 10 %. It re-arms after charging or recovering 10 points.
+- Toasts need an AppUserModelID: FreakyPods writes one per-user under
+  `HKCU\Software\Classes\AppUserModelId\FreakyPods.FreakyPods` (no admin).
+  If toasts never appear, check Settings → System → Notifications → FreakyPods.
+
 ## Roadmap
 
 - [x] Phase 1: BLE battery tray
-- [ ] Phase 1.5: battery popup window, low-battery toast, start with Windows, settings (pin model, RSSI)
+- [x] Battery popup (tray left-click, or when the case lid opens) and low-battery toasts
+- [ ] Start with Windows, settings (pin model, RSSI, toast levels), app icon for toasts
 - [ ] Phase 2: auto pause/resume on ear removal (`GlobalSystemMediaTransportControlsSessionManager`)
 - [ ] Phase 3: KMDF L2CAP bridge driver + AAP (noise control, conversation awareness, exact battery)
 
