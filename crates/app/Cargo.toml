@@ -1,0 +1,29 @@
+[package]
+name = "freakypods"
+description = "Open-source battery tray for AirPods on Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "freakypods"
+path = "src/main.rs"
+
+[[bin]]
+name = "freakypods-dump"
+path = "src/bin/freakypods-dump.rs"
+
+[dependencies]
+freakypods-core = { path = "../core" }
+tao = "0.38"
+tray-icon = "0.28"
+
+[dependencies.windows]
+version = "0.101"
+features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+]

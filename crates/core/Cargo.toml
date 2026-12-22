@@ -1,0 +1,8 @@
+[package]
+name = "freakypods-core"
+description = "Platform-independent parsing of Apple proximity-pairing BLE advertisements"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
