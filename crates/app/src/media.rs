@@ -10,7 +10,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Win32::Media::Audio::{
-    Headphones, Headset, IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, eMultimedia, eRender,
+    Headphones, Headset, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
@@ -91,9 +91,15 @@ fn resume(paused: &mut Vec<Session>) -> Result<usize> {
 /// Asking "is it Bluetooth?" is not reliable: laptops with Intel's Bluetooth
 /// audio offload list AirPods under `INTELAUDIO`, not `BTHENUM`.
 pub fn output_is_headphones() -> Result<bool> {
-    let form = unsafe {
+    let device = unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?
+    };
+    is_headphones(&device)
+}
+
+pub fn is_headphones(device: &IMMDevice) -> Result<bool> {
+    let form = unsafe {
         u32::try_from(&device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_AudioEndpoint_FormFactor)?)?
     };
     Ok(form == Headphones.0 as u32 || form == Headset.0 as u32)

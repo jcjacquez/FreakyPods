@@ -32,7 +32,10 @@ Needs Windows 10 1803+ with a Bluetooth LE adapter, and Rust (MSVC toolchain).
 | `driver/` | KMDF driver that bridges an L2CAP channel to a file handle, plus build and install scripts |
 | `crates/core/src/ear.rs` | When removing or returning a bud should pause or resume. Unit-tested. |
 | `crates/app/src/media.rs` | Pauses and resumes Windows media sessions |
+| `crates/app/src/instance.rs` | One copy at a time: a new one closes the old one |
+| `crates/app/src/keep_awake.rs` | Low audio latency: silent stream that keeps the headphones awake |
 | `crates/app/src/settings.rs` | Saved settings (registry, per user) |
+| `crates/app/src/startup.rs` | **Start with Windows** in the tray menu (per user, off by default) |
 | `crates/core/src/alerts.rs` | When to pop up (lid opened) and when to warn (20 %, then 10 %). Unit-tested. |
 | `crates/app/src/main.rs` | Tray icon + menu (tao + tray-icon), event loop, `--demo` |
 | `crates/app/src/popup.rs` | Battery popup window, drawn with GDI |
@@ -76,6 +79,17 @@ Taking a bud out pauses whatever is playing; putting one back in resumes it.
   choice is saved under `HKCU\Software\FreakyPods`.
 
 `--demo` takes a bud out at 26 s and puts it back at 31 s, and pauses real media.
+
+## Low audio latency
+
+After a few quiet seconds the AirPods go into standby, and the next sound starts
+late or loses its beginning. **Low audio latency** in the tray menu (off by
+default) keeps them awake by playing silence.
+
+- It does not shorten the constant delay Bluetooth adds, such as lag in games.
+- Only while headphones are Windows' default output. It uses more AirPods battery.
+- Stops after 3 minutes without keyboard or mouse input, so the PC can still go
+  to sleep, and starts again when you are back.
 
 ## Noise control
 
@@ -134,7 +148,8 @@ documented byte layouts independently and copies no code).
 
 - [x] Phase 1: BLE battery tray
 - [x] Battery popup (tray left-click, or when the case lid opens) and low-battery toasts
-- [ ] Start with Windows, settings (pin model, RSSI, toast levels), app icon for toasts
+- [x] Start with Windows
+- [ ] Settings (pin model, RSSI, toast levels), app icon for toasts
 - [x] Phase 2: auto pause/resume on ear removal
 - [x] AAP protocol and noise-control UI (works with `--demo`)
 - [x] KMDF L2CAP bridge driver, so the controls work on real AirPods

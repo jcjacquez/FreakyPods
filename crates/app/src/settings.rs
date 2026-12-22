@@ -6,6 +6,7 @@ use windows::Win32::System::Registry::{
 use windows::core::{HSTRING, Result, w};
 
 pub const AUTO_PAUSE: &str = "AutoPause";
+pub const LOW_LATENCY: &str = "LowLatency";
 
 pub fn get_bool(name: &str, default: bool) -> bool {
     let mut value = 0u32;

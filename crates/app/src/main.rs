@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use freakypods::ble::{ScanEvent, Scanner};
+use freakypods::keep_awake::KeepAwake;
 use freakypods::link::{self, Link, LinkError, LinkEvent};
 use freakypods::media::MediaController;
 use freakypods::popup::{Click, ModeControls, Popup};
-use freakypods::{driver, icon, settings, toast};
+use freakypods::{driver, icon, instance, settings, startup, toast};
 use freakypods_core::aap::{self, NoiseMode, Session};
 use freakypods_core::tracker::TrackerConfig;
 use freakypods_core::{
@@ -32,6 +33,8 @@ enum AppEvent {
     TrayLeftClick,
     /// The AAP channel opened, closed or received a packet.
     Link(LinkEvent),
+    /// A newer copy of FreakyPods was started and takes over.
+    Replaced,
 }
 
 struct Ui {
@@ -44,6 +47,8 @@ struct Ui {
     modes: Vec<(NoiseMode, CheckMenuItem)>,
     conversation: CheckMenuItem,
     auto_pause: CheckMenuItem,
+    low_latency: CheckMenuItem,
+    startup: CheckMenuItem,
     open: MenuItem,
     quit: MenuItem,
 }
@@ -71,6 +76,13 @@ impl Ui {
             settings::get_bool(settings::AUTO_PAUSE, true),
             None,
         );
+        let low_latency = CheckMenuItem::new(
+            "Low audio latency (uses more battery)",
+            true,
+            settings::get_bool(settings::LOW_LATENCY, false),
+            None,
+        );
+        let startup = CheckMenuItem::new("Start with Windows", true, startup::is_enabled(), None);
         let open = MenuItem::new("Show battery", true, None);
         let quit = MenuItem::new("Quit FreakyPods", true, None);
 
@@ -84,6 +96,8 @@ impl Ui {
             &PredefinedMenuItem::separator(),
             &noise,
             &auto_pause,
+            &low_latency,
+            &startup,
             &open,
             &quit,
         ])
@@ -98,7 +112,7 @@ impl Ui {
             .build()
             .expect("create tray icon");
 
-        Ui { tray, title, left, right, case, noise, modes, conversation, auto_pause, open, quit }
+        Ui { tray, title, left, right, case, noise, modes, conversation, auto_pause, low_latency, startup, open, quit }
     }
 
     /// Sync the Noise control submenu with what we know. Also undoes the
@@ -281,6 +295,19 @@ fn main() {
     let demo_link = demo && !args.iter().any(|a| a == "--no-link");
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
 
+    // Before touching the driver: only one copy can use it. The demo uses
+    // nothing shared, so it may run next to the real thing.
+    if !demo {
+        let proxy = event_loop.create_proxy();
+        match instance::take_over(move || {
+            let _ = proxy.send_event(AppEvent::Replaced);
+        }) {
+            Ok(true) => {}
+            Ok(false) => eprintln!("another FreakyPods is running and did not close"),
+            Err(e) => eprintln!("could not check for another FreakyPods: {e}"),
+        }
+    }
+
     let proxy = event_loop.create_proxy();
     let on_event: link::OnEvent = Box::new(move |event| {
         let _ = proxy.send_event(AppEvent::Link(event));
@@ -359,6 +386,7 @@ fn main() {
     let mut low = LowBatteryWatcher::default();
     let mut ear = EarWatcher::default();
     let media = MediaController::start();
+    let keep_awake = KeepAwake::start(settings::get_bool(settings::LOW_LATENCY, false));
     let mut ui: Option<Ui> = None;
     let mut popup: Option<Popup> = None;
     let mut scanner = scanner;
@@ -394,8 +422,14 @@ fn main() {
             }
             Event::UserEvent(AppEvent::Link(LinkEvent::Packet(packet))) => {
                 let (msg, changed) = session.on_packet(&packet);
-                if let Some(m) = &msg {
-                    eprintln!("AAP <- {m:?}");
+                match &msg {
+                    // The contents can include serial numbers and Bluetooth
+                    // addresses, and logs get pasted into bug reports.
+                    Some(aap::Message::Other { opcode, payload }) => {
+                        eprintln!("AAP <- opcode {opcode:#04x}, {} bytes", payload.len());
+                    }
+                    Some(m) => eprintln!("AAP <- {m:?}"),
+                    None => {}
                 }
                 if changed {
                     refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
@@ -451,6 +485,14 @@ fn main() {
                     ui.title.set_text(format!("Bluetooth scan stopped: {reason}"));
                 }
             }
+            Event::UserEvent(AppEvent::Replaced) => {
+                eprintln!("a newer FreakyPods was started, quitting");
+                scanner.take();
+                popup.take();
+                ui.take(); // removes the tray icon
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
             Event::UserEvent(AppEvent::TrayLeftClick) => {
                 if let Some(p) = &mut popup {
                     p.toggle_from_tray();
@@ -476,6 +518,18 @@ fn main() {
                         if let Err(e) = settings::set_bool(settings::AUTO_PAUSE, u.auto_pause.is_checked()) {
                             eprintln!("could not save setting: {e}");
                         }
+                    } else if e.id == *u.low_latency.id() {
+                        let on = u.low_latency.is_checked();
+                        keep_awake.set(on);
+                        if let Err(e) = settings::set_bool(settings::LOW_LATENCY, on) {
+                            eprintln!("could not save setting: {e}");
+                        }
+                    } else if e.id == *u.startup.id() {
+                        if let Err(e) = startup::set_enabled(u.startup.is_checked()) {
+                            eprintln!("could not change startup: {e}");
+                        }
+                        // Show what Windows will really do.
+                        u.startup.set_checked(startup::is_enabled());
                     } else if e.id == *u.conversation.id() {
                         let on = session.conversation_awareness != Some(true);
                         send(&mut link, &aap::set_conversation_awareness(on));
