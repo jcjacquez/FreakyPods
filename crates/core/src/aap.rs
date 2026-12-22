@@ -11,6 +11,8 @@
 //! a copy of LibrePods code. Items marked UNVERIFIED were documented only for
 //! some models or only on macOS.
 
+use crate::{Battery, Model, PodsStatus};
+
 /// L2CAP PSM of the AAP channel.
 pub const PSM: u16 = 0x1001;
 
@@ -22,7 +24,9 @@ pub const HANDSHAKE: [u8; 16] = [0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00,
 pub const ENABLE_FEATURES: [u8; 14] = [0x04, 0x00, 0x04, 0x00, 0x4D, 0x00, 0xFF, 0x00, 0, 0, 0, 0, 0, 0];
 
 /// Subscribes to battery, ear detection, noise mode, conversation awareness...
-pub const REQUEST_NOTIFICATIONS: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFE, 0xFF];
+/// The variant ending `FE FF`, captured from macOS, gets no battery reports
+/// from AirPods Pro 3.
+pub const REQUEST_NOTIFICATIONS: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
 
 const HEADER: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
 
@@ -105,7 +109,8 @@ pub enum ChargeStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentBattery {
     pub component: Component,
-    pub percent: u8,
+    /// `None` when the AirPods do not know it either.
+    pub percent: Option<u8>,
     pub status: ChargeStatus,
 }
 
@@ -193,20 +198,80 @@ fn parse_battery(body: &[u8]) -> Option<Vec<ComponentBattery>> {
             0x04 => ChargeStatus::Disconnected,
             _ => ChargeStatus::Unknown,
         };
-        out.push(ComponentBattery { component, percent: e[2].min(100), status });
+        out.push(ComponentBattery { component, percent: Some(e[2]).filter(|p| *p <= 100), status });
     }
     Some(out)
 }
 
-/// What we know about the connected AirPods' settings, kept up to date from
-/// the messages they send.
+/// What we know about the connected AirPods, kept up to date from the messages
+/// they send. Start a new one whenever the channel opens or closes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Session {
     pub noise_mode: Option<NoiseMode>,
     pub conversation_awareness: Option<bool>,
+    model: Option<Model>,
+    left: Option<Battery>,
+    right: Option<Battery>,
+    case: Option<Battery>,
+    worn: Option<u8>,
 }
 
 impl Session {
+    /// A session with connected AirPods of this model.
+    pub fn new(model: Option<Model>) -> Self {
+        Session { model, ..Self::default() }
+    }
+
+    /// How many buds are in an ear, if the AirPods have told us.
+    pub fn worn(&self) -> Option<u8> {
+        self.worn
+    }
+
+    /// The best status we can show: what the AirPods report over the channel
+    /// where we have it, and their broadcast for the rest.
+    pub fn status(&self, broadcast: Option<&PodsStatus>) -> Option<PodsStatus> {
+        let Some(model) = self.model.filter(|_| self.left.is_some() || self.right.is_some()) else {
+            return broadcast.cloned();
+        };
+        // A broadcast from another model is somebody else's AirPods.
+        let mut s = broadcast.filter(|b| b.model == model).cloned().unwrap_or(PodsStatus {
+            model,
+            left: None,
+            right: None,
+            case: None,
+            left_in_ear: false,
+            right_in_ear: false,
+            lid_open: false,
+            broadcaster_is_left: false,
+            color: 0,
+        });
+        s.left = self.left.or(s.left);
+        s.right = self.right.or(s.right);
+        s.case = self.case.or(s.case);
+        // With one bud in, the channel does not say which, so that comes from
+        // the broadcast, which may take a moment to catch up.
+        if let Some(n @ (0 | 2)) = self.worn {
+            s.left_in_ear = n == 2;
+            s.right_in_ear = n == 2;
+        }
+        Some(s)
+    }
+
+    fn on_battery(&mut self, readings: &[ComponentBattery]) {
+        for r in readings {
+            let slot = match r.component {
+                Component::Left => &mut self.left,
+                Component::Right => &mut self.right,
+                Component::Case => &mut self.case,
+            };
+            // A disconnected part reports 0 %, which is not its battery.
+            *slot = r.percent.filter(|_| r.status != ChargeStatus::Disconnected).map(|percent| Battery {
+                percent,
+                charging: r.status == ChargeStatus::Charging,
+            });
+        }
+    }
+
     /// Packets to send, in order, right after the channel opens.
     pub fn opening_packets() -> [&'static [u8]; 3] {
         [&HANDSHAKE, &ENABLE_FEATURES, &REQUEST_NOTIFICATIONS]
@@ -219,6 +284,17 @@ impl Session {
         let changed = match &msg {
             Some(Message::NoiseMode(m)) => self.noise_mode.replace(*m) != Some(*m),
             Some(Message::ConversationAwareness(on)) => self.conversation_awareness.replace(*on) != Some(*on),
+            Some(Message::Battery(readings)) => {
+                self.on_battery(readings);
+                false
+            }
+            // Ignore states we do not know rather than guess and pause music.
+            Some(Message::EarDetection { primary, secondary })
+                if ![primary, secondary].iter().any(|e| matches!(e, EarState::Unknown(_))) =>
+            {
+                self.worn = Some([primary, secondary].iter().filter(|e| ***e == EarState::InEar).count() as u8);
+                false
+            }
             _ => false,
         };
         (msg, changed)
@@ -303,9 +379,9 @@ mod tests {
         assert_eq!(
             b,
             vec![
-                ComponentBattery { component: Component::Right, percent: 100, status: ChargeStatus::Discharging },
-                ComponentBattery { component: Component::Left, percent: 99, status: ChargeStatus::Charging },
-                ComponentBattery { component: Component::Case, percent: 17, status: ChargeStatus::Discharging },
+                ComponentBattery { component: Component::Right, percent: Some(100), status: ChargeStatus::Discharging },
+                ComponentBattery { component: Component::Left, percent: Some(99), status: ChargeStatus::Charging },
+                ComponentBattery { component: Component::Case, percent: Some(17), status: ChargeStatus::Discharging },
             ]
         );
     }
@@ -348,6 +424,73 @@ mod tests {
         assert_eq!(s.noise_mode, Some(NoiseMode::Transparency));
         assert!(s.on_packet(&set_conversation_awareness(false)).1);
         assert_eq!(s.conversation_awareness, Some(false));
+    }
+
+    fn broadcast(model: Model) -> PodsStatus {
+        let ten = |percent| Some(Battery { percent, charging: false });
+        PodsStatus {
+            model,
+            left: ten(50),
+            right: ten(50),
+            case: ten(80),
+            left_in_ear: true,
+            right_in_ear: false,
+            lid_open: false,
+            broadcaster_is_left: true,
+            color: 0,
+        }
+    }
+
+    /// As sent by real AirPods Pro 3, worn, with the case away.
+    const REAL_BATTERY: [u8; 22] = [
+        0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, //
+        0x02, 0x01, 54, 0x02, 0x01, //
+        0x04, 0x01, 53, 0x02, 0x01, //
+        0x08, 0x01, 0, 0x04, 0x01,
+    ];
+
+    fn ears(primary: u8, secondary: u8) -> [u8; 8] {
+        [0x04, 0x00, 0x04, 0x00, 0x06, 0x00, primary, secondary]
+    }
+
+    #[test]
+    fn exact_battery_replaces_the_broadcast() {
+        let ad = broadcast(Model::AirPodsPro3);
+        let mut s = Session::new(Some(Model::AirPodsPro3));
+        assert_eq!(s.status(Some(&ad)), Some(ad.clone()), "nothing reported yet");
+        assert_eq!(s.status(None), None);
+
+        s.on_packet(&REAL_BATTERY);
+        let got = s.status(Some(&ad)).unwrap();
+        assert_eq!((got.left.unwrap().percent, got.right.unwrap().percent), (53, 54));
+        assert_eq!(got.case, ad.case, "a disconnected case is not at 0 %");
+        // Works without broadcasts, and ignores somebody else's.
+        assert_eq!(s.status(None).unwrap().left.unwrap().percent, 53);
+        let other = s.status(Some(&broadcast(Model::AirPodsPro2))).unwrap();
+        assert_eq!((other.model, other.case), (Model::AirPodsPro3, None));
+    }
+
+    #[test]
+    fn impossible_battery_is_unknown() {
+        let p = [0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x04, 0x01, 0xFF, 0x02, 0x01];
+        let Some(Message::Battery(b)) = parse(&p) else { panic!("not battery") };
+        assert_eq!(b[0].percent, None);
+    }
+
+    #[test]
+    fn counts_worn_buds() {
+        let mut s = Session::new(Some(Model::AirPodsPro3));
+        assert_eq!(s.worn(), None);
+        for (packet, worn) in [(ears(0, 0), 2), (ears(1, 0), 1), (ears(0, 1), 1), (ears(0, 9), 1), (ears(2, 2), 0)] {
+            s.on_packet(&packet);
+            assert_eq!(s.worn(), Some(worn), "{packet:?}");
+        }
+        s.on_packet(&REAL_BATTERY);
+        let ad = broadcast(Model::AirPodsPro3);
+        assert!(!s.status(Some(&ad)).unwrap().left_in_ear, "none worn beats a late broadcast");
+        s.on_packet(&ears(1, 0));
+        let got = s.status(Some(&ad)).unwrap();
+        assert_eq!((got.left_in_ear, got.right_in_ear), (true, false), "which one: from the broadcast");
     }
 
     #[test]

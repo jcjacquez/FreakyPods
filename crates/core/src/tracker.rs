@@ -69,7 +69,7 @@ impl Tracker {
             }
         }
 
-        let changed = self.current.as_ref().map(|c| comparable(&c.status) != comparable(&status)).unwrap_or(true);
+        let changed = !self.current.as_ref().is_some_and(|c| c.status.looks_like(&status));
         self.current = Some(Seen { status, rssi, at: now });
         changed
     }
@@ -88,14 +88,6 @@ impl Tracker {
 
     pub fn current(&self) -> Option<&PodsStatus> {
         self.current.as_ref().map(|c| &c.status)
-    }
-}
-
-/// Ignore which pod happened to broadcast: it alternates and is not user-visible.
-fn comparable(s: &PodsStatus) -> PodsStatus {
-    PodsStatus {
-        broadcaster_is_left: false,
-        ..s.clone()
     }
 }
 

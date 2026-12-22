@@ -17,7 +17,7 @@ use freakypods::{driver, icon, instance, settings, startup, toast};
 use freakypods_core::aap::{self, NoiseMode, Session};
 use freakypods_core::tracker::TrackerConfig;
 use freakypods_core::{
-    Battery, EarWatcher, LidWatcher, LowBatteryAlert, LowBatteryWatcher, Model, PodsStatus, Tracker,
+    Battery, EarSource, EarWatcher, LidWatcher, LowBatteryAlert, LowBatteryWatcher, Model, PodsStatus, Tracker,
     parse_proximity_pairing,
 };
 use tao::event::{ElementState, Event, MouseButton as WinMouseButton, StartCause, WindowEvent};
@@ -267,17 +267,26 @@ fn mode_controls(status: Option<&PodsStatus>, session: &Session, link_error: Opt
 fn refresh_modes(
     ui: Option<&Ui>,
     popup: Option<&mut Popup>,
-    tracker: &Tracker,
+    status: Option<&PodsStatus>,
     session: &Session,
     link: &Result<Box<dyn Link>, LinkError>,
 ) {
     let error = link.as_ref().err();
     if let Some(ui) = ui {
-        ui.show_modes(tracker.current().map(|s| s.model), session, error);
+        ui.show_modes(status.map(|s| s.model), session, error);
     }
     if let Some(p) = popup {
-        p.set_modes(mode_controls(tracker.current(), session, error));
+        p.set_modes(mode_controls(status, session, error));
     }
+}
+
+/// Buds in ear: from the AirPods themselves if connected, else broadcasts.
+fn ear_reading(tracker: &Tracker, session: &Session) -> Option<(EarSource, u8)> {
+    if let Some(worn) = session.worn() {
+        return Some((EarSource::Channel, worn));
+    }
+    let s = tracker.current()?;
+    Some((EarSource::Broadcast, u8::from(s.left_in_ear) + u8::from(s.right_in_ear)))
 }
 
 fn send(link: &mut Result<Box<dyn Link>, LinkError>, packet: &[u8]) {
@@ -390,8 +399,12 @@ fn main() {
     let mut ui: Option<Ui> = None;
     let mut popup: Option<Popup> = None;
     let mut scanner = scanner;
+    // What the UI shows now: broadcasts and channel reports combined.
+    let mut shown: Option<PodsStatus> = None;
 
     event_loop.run(move |event, target, control_flow| {
+        // Whether this event may have changed the AirPods' status.
+        let mut news = false;
         match event {
             // Build the tray once the loop is running (required on macOS,
             // harmless on Windows, keeps the code portable).
@@ -405,23 +418,26 @@ fn main() {
                     Ok(p) => popup = Some(p),
                     Err(e) => eprintln!("could not create popup: {e}"),
                 }
-                refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+                refresh_modes(ui.as_ref(), popup.as_mut(), shown.as_ref(), &session, &link);
             }
-            Event::UserEvent(AppEvent::Link(LinkEvent::Up(l))) => {
+            Event::UserEvent(AppEvent::Link(LinkEvent::Up { link: l, model })) => {
                 eprintln!("AAP: connected");
                 link = Ok(l);
-                session = Session::default();
-                refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+                session = Session::new(model);
+                news = true;
+                refresh_modes(ui.as_ref(), popup.as_mut(), shown.as_ref(), &session, &link);
             }
             Event::UserEvent(AppEvent::Link(LinkEvent::Down(e))) => {
                 eprintln!("AAP: {e}");
                 // Dropping the old link closes our end of the channel.
                 link = Err(e);
                 session = Session::default();
-                refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+                news = true;
+                refresh_modes(ui.as_ref(), popup.as_mut(), shown.as_ref(), &session, &link);
             }
             Event::UserEvent(AppEvent::Link(LinkEvent::Packet(packet))) => {
                 let (msg, changed) = session.on_packet(&packet);
+                news = matches!(msg, Some(aap::Message::Battery(_) | aap::Message::EarDetection { .. }));
                 match &msg {
                     // The contents can include serial numbers and Bluetooth
                     // addresses, and logs get pasted into bug reports.
@@ -429,55 +445,25 @@ fn main() {
                         eprintln!("AAP <- opcode {opcode:#04x}, {} bytes", payload.len());
                     }
                     Some(m) => eprintln!("AAP <- {m:?}"),
-                    None => {}
+                    None => eprintln!("AAP <- unreadable packet, {} bytes", packet.len()),
                 }
                 if changed {
-                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+                    refresh_modes(ui.as_ref(), popup.as_mut(), shown.as_ref(), &session, &link);
                 }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if let Some(p) = &mut popup {
                     p.tick(Instant::now());
                 }
+                news = true; // a bud may have settled back in
             }
             Event::UserEvent(AppEvent::Pods(status, rssi)) => {
-                let now = Instant::now();
-                let changed = tracker.observe(status, rssi, now);
+                tracker.observe(status, rssi, Instant::now());
                 // Every advertisement, not just changes: resuming is timed.
-                if let Some(action) = ear.update(tracker.current(), now) {
-                    if ui.as_ref().is_some_and(|ui| ui.auto_pause.is_checked()) {
-                        media.send(action);
-                    }
-                }
-                if changed {
-                    let current = tracker.current();
-                    if let Some(ui) = &ui {
-                        ui.show(current);
-                    }
-                    if let Some(p) = &mut popup {
-                        p.set_status(current);
-                        if lid.update(current) {
-                            p.show_passive();
-                        }
-                    }
-                    if let (Some(s), Some(alert)) = (current, low.update(current)) {
-                        low_battery_toast(s, &alert);
-                    }
-                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
-                }
+                news = true;
             }
             Event::UserEvent(AppEvent::Tick) => {
-                if tracker.expire(Instant::now()) {
-                    if let Some(ui) = &ui {
-                        ui.show(None);
-                    }
-                    if let Some(p) = &mut popup {
-                        p.set_status(None);
-                    }
-                    lid.update(None);
-                    ear.update(None, Instant::now());
-                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
-                }
+                news = tracker.expire(Instant::now());
             }
             Event::UserEvent(AppEvent::ScannerStopped(reason)) => {
                 if let Some(ui) = &ui {
@@ -535,7 +521,7 @@ fn main() {
                         send(&mut link, &aap::set_conversation_awareness(on));
                     }
                     // Check marks follow what the buds confirm, not the click.
-                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+                    refresh_modes(ui.as_ref(), popup.as_mut(), shown.as_ref(), &session, &link);
                 }
             }
             Event::RedrawRequested(id) => {
@@ -569,7 +555,40 @@ fn main() {
             _ => {}
         }
 
-        *control_flow = match popup.as_ref().and_then(Popup::deadline) {
+        if news {
+            if let Some(action) = ear.update(ear_reading(&tracker, &session), Instant::now()) {
+                if ui.as_ref().is_some_and(|ui| ui.auto_pause.is_checked()) {
+                    media.send(action);
+                }
+            }
+            let status = session.status(tracker.current());
+            let same = match (&status, &shown) {
+                (Some(a), Some(b)) => a.looks_like(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                shown = status;
+                let status = shown.as_ref();
+                if let Some(ui) = &ui {
+                    ui.show(status);
+                }
+                let opened = lid.update(status);
+                if let Some(p) = &mut popup {
+                    p.set_status(status);
+                    if opened {
+                        p.show_passive();
+                    }
+                }
+                if let (Some(s), Some(alert)) = (status, low.update(status)) {
+                    low_battery_toast(s, &alert);
+                }
+                refresh_modes(ui.as_ref(), popup.as_mut(), status, &session, &link);
+            }
+        }
+
+        let deadline = [popup.as_ref().and_then(Popup::deadline), ear.deadline()].into_iter().flatten().min();
+        *control_flow = match deadline {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         };

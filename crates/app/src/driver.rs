@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use freakypods_core::Model;
 use freakypods_core::aap::Session;
 use windows::Win32::Devices::Bluetooth::{BLUETOOTH_DEVICE_INFO, BluetoothGetDeviceInfo};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -62,11 +63,20 @@ pub fn start(mut on_event: OnEvent) {
 /// Open the channel, then feed packets to `on_event` until it breaks.
 fn run_channel(path: &[u16], on_event: &mut OnEvent) -> windows::core::Result<std::convert::Infallible> {
     let channel = Arc::new(Channel::open(path)?);
-    for packet in Session::opening_packets() {
-        channel.write(packet)?;
-        std::thread::sleep(SETTLE);
-    }
-    on_event(LinkEvent::Up(Box::new(DriverLink(channel.clone()))));
+    let model = model_from_path(&String::from_utf16_lossy(path));
+    on_event(LinkEvent::Up { link: Box::new(DriverLink(channel.clone())), model });
+    // Read while sending: the buds answer with a burst of packets, and the
+    // Bluetooth stack drops what does not fit in its queue.
+    let opening = channel.clone();
+    std::thread::spawn(move || {
+        for packet in Session::opening_packets() {
+            if let Err(e) = opening.write(packet) {
+                eprintln!("AAP: opening packet failed: {e}");
+                return; // the reader notices a dead channel by itself
+            }
+            std::thread::sleep(SETTLE);
+        }
+    });
     let mut buffer = vec![0u8; 4096];
     loop {
         let n = channel.read(&mut buffer)?;
@@ -206,6 +216,13 @@ fn address_from_path(path: &str) -> Option<u64> {
     (address.len() == 12).then(|| u64::from_str_radix(address, 16).ok()).flatten()
 }
 
+/// The Bluetooth product ID is the same number the broadcasts use.
+fn model_from_path(path: &str) -> Option<Model> {
+    let id = path.split('#').nth(1)?.to_ascii_uppercase();
+    let (_, pid) = id.rsplit_once("PID&")?;
+    u16::from_str_radix(pid, 16).ok().map(Model::from_id)
+}
+
 fn is_connected(address: u64) -> bool {
     let mut info =
         BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
@@ -227,6 +244,9 @@ mod tests {
     fn reads_the_address_from_an_interface_path() {
         let path = r"\\?\BTHENUM#{74ec2172-0bad-4d01-8f77-997b2be0722a}_VID&0001004c_PID&2027#7&3b5cea3a&0&A1B2C3D4E5F6_C00000000#{b5e9a5c2-6f0d-4e4b-9c53-2d1f7a86e0b4}";
         assert_eq!(address_from_path(path), Some(0xA1B2_C3D4_E5F6));
+        assert_eq!(model_from_path(path), Some(Model::AirPodsPro3));
+        assert_eq!(model_from_path(&path.to_lowercase()), Some(Model::AirPodsPro3));
+        assert_eq!(model_from_path("nonsense"), None);
         assert_eq!(address_from_path(r"\\?\BTHENUM#x#nonsense#y"), None);
         assert_eq!(address_from_path(""), None);
     }

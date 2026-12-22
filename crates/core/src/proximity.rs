@@ -57,6 +57,12 @@ pub struct PodsStatus {
 }
 
 impl PodsStatus {
+    /// Whether both would look the same on screen. Which bud broadcast is
+    /// ignored: it alternates and is not shown.
+    pub fn looks_like(&self, other: &PodsStatus) -> bool {
+        PodsStatus { broadcaster_is_left: other.broadcaster_is_left, ..self.clone() } == *other
+    }
+
     /// The lowest bud battery, used for the tray icon.
     pub fn lowest_bud(&self) -> Option<u8> {
         [self.left, self.right]

@@ -12,7 +12,7 @@ pub mod proximity;
 pub mod tracker;
 
 pub use alerts::{LidWatcher, LowBatteryAlert, LowBatteryWatcher};
-pub use ear::{EarWatcher, MediaAction};
+pub use ear::{EarSource, EarWatcher, MediaAction};
 pub use model::Model;
 pub use proximity::{Battery, PodsStatus, parse_proximity_pairing};
 pub use tracker::Tracker;

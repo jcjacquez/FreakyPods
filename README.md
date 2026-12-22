@@ -71,8 +71,10 @@ Taking a bud out pauses whatever is playing; putting one back in resumes it.
 
 - Only when Windows' default output is headphones or a headset, so buds playing
   from your phone do not pause the PC's speakers.
-- Resumes only what FreakyPods paused, after the bud has been in for a second,
-  and only within 5 minutes.
+- With the driver, the AirPods report ear changes directly, which is quicker
+  than waiting for their next Bluetooth broadcast.
+- Resumes only what FreakyPods paused, once the bud has settled (0.3 s with the
+  driver, 1 s without), and only within 5 minutes.
 - Works with apps that show up in the Windows media flyout (browsers, Spotify...).
   Games and apps without media controls are not paused.
 - Turn it off with **Pause when a bud is taken out** in the tray menu. The
@@ -154,7 +156,7 @@ documented byte layouts independently and copies no code).
 - [x] AAP protocol and noise-control UI (works with `--demo`)
 - [x] KMDF L2CAP bridge driver, so the controls work on real AirPods
 - [ ] Microsoft-signed driver, so users don't need test mode
-- [ ] Use AAP's exact 1 % battery and ear detection once connected
+- [x] Use AAP's exact 1 % battery and ear detection once connected
 
 ## References
 

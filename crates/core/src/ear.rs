@@ -2,8 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use crate::PodsStatus;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaAction {
     Pause,
@@ -11,30 +9,60 @@ pub enum MediaAction {
     Resume,
 }
 
-/// A bud must read as back in for this long before we resume. Pausing is
-/// immediate: if two broadcasts disagree, we end up paused, not flapping.
-const RESUME_SETTLE: Duration = Duration::from_secs(1);
+/// Where a reading came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarSource {
+    /// Bluetooth broadcasts: a little late, and the two buds can disagree.
+    Broadcast,
+    /// The AirPods' own reports over the control channel.
+    Channel,
+}
+
+impl EarSource {
+    /// A bud must read as back in for this long before we resume. Pausing is
+    /// immediate: if two readings disagree, we end up paused, not flapping.
+    fn settle(self) -> Duration {
+        match self {
+            Self::Broadcast => Duration::from_secs(1),
+            Self::Channel => Duration::from_millis(300),
+        }
+    }
+}
+
 /// After this long, putting a bud in no longer restarts old audio.
 const RESUME_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Default)]
 pub struct EarWatcher {
-    /// Buds in ear at the last update; `None` until we have seen the AirPods.
-    worn: Option<u8>,
+    /// Buds in ear at the last update, and who said so; `None` until we have
+    /// seen the AirPods.
+    last: Option<(EarSource, u8)>,
     paused_at: Option<Instant>,
     back_in_since: Option<Instant>,
 }
 
 impl EarWatcher {
-    /// Call for every advertisement, changed or not, so the settle time runs.
-    pub fn update(&mut self, status: Option<&PodsStatus>, now: Instant) -> Option<MediaAction> {
-        let Some(s) = status else {
+    /// When to call `update` again even if nothing was received.
+    pub fn deadline(&self) -> Option<Instant> {
+        let (source, _) = self.last?;
+        Some(self.back_in_since? + source.settle())
+    }
+
+    /// Feed the number of buds in an ear. Call for every reading, changed or
+    /// not, and at `deadline`.
+    pub fn update(&mut self, reading: Option<(EarSource, u8)>, now: Instant) -> Option<MediaAction> {
+        let Some((source, worn)) = reading else {
             // Out of range or in the closed case: not a removal, start over.
             *self = Self::default();
             return None;
         };
-        let worn = u8::from(s.left_in_ear) + u8::from(s.right_in_ear);
-        let before = self.worn.replace(worn)?;
+        let (last_source, before) = self.last.replace((source, worn))?;
+        if last_source != source {
+            // The two sources can lag each other, so a difference between
+            // them does not mean a bud moved.
+            self.back_in_since = None;
+            return None;
+        }
 
         if worn < before {
             self.paused_at = Some(now);
@@ -48,7 +76,7 @@ impl EarWatcher {
             self.paused_at = None;
             self.back_in_since = None;
         }
-        if self.back_in_since.is_some_and(|t| now.duration_since(t) >= RESUME_SETTLE) {
+        if self.back_in_since.is_some_and(|t| now.duration_since(t) >= source.settle()) {
             self.paused_at = None;
             self.back_in_since = None;
             return Some(MediaAction::Resume);
@@ -60,20 +88,10 @@ impl EarWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Model;
+    use EarSource::{Broadcast, Channel};
 
-    fn worn(left: bool, right: bool) -> PodsStatus {
-        PodsStatus {
-            model: Model::AirPodsPro3,
-            left: None,
-            right: None,
-            case: None,
-            left_in_ear: left,
-            right_in_ear: right,
-            lid_open: false,
-            broadcaster_is_left: true,
-            color: 0,
-        }
+    fn worn(left: bool, right: bool) -> (EarSource, u8) {
+        (Broadcast, u8::from(left) + u8::from(right))
     }
 
     /// Feeds (milliseconds, left, right) and collects the actions.
@@ -82,7 +100,7 @@ mod tests {
         steps
             .iter()
             .filter_map(|&(ms, l, r)| {
-                w.update(Some(&worn(l, r)), start + Duration::from_millis(ms)).map(|a| (ms, a))
+                w.update(Some(worn(l, r)), start + Duration::from_millis(ms)).map(|a| (ms, a))
             })
             .collect()
     }
@@ -116,8 +134,31 @@ mod tests {
     #[test]
     fn losing_the_airpods_is_not_a_removal() {
         let (mut w, t) = (EarWatcher::default(), Instant::now());
-        w.update(Some(&worn(true, true)), t);
+        w.update(Some(worn(true, true)), t);
         assert_eq!(w.update(None, t), None);
-        assert_eq!(w.update(Some(&worn(false, false)), t), None);
+        assert_eq!(w.update(Some(worn(false, false)), t), None);
+    }
+
+    #[test]
+    fn channel_resumes_sooner_and_on_its_own_timer() {
+        let (mut w, t) = (EarWatcher::default(), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        w.update(Some((Channel, 2)), at(0));
+        assert_eq!(w.update(Some((Channel, 1)), at(1000)), Some(Pause));
+        assert_eq!(w.deadline(), None);
+        assert_eq!(w.update(Some((Channel, 2)), at(3000)), None);
+        assert_eq!(w.deadline(), Some(at(3300)));
+        assert_eq!(w.update(Some((Channel, 2)), at(3300)), Some(Resume));
+        assert_eq!(w.deadline(), None);
+    }
+
+    #[test]
+    fn switching_source_is_not_a_removal() {
+        let (mut w, t) = (EarWatcher::default(), Instant::now());
+        w.update(Some((Broadcast, 2)), t);
+        assert_eq!(w.update(Some((Channel, 1)), t), None);
+        assert_eq!(w.update(Some((Channel, 0)), t), Some(Pause));
+        assert_eq!(w.update(Some((Broadcast, 2)), t), None);
+        assert_eq!(w.deadline(), None, "nor a return");
     }
 }

@@ -4,14 +4,15 @@
 //! - [`crate::driver::start`]: the real channel, through the kernel driver.
 //! - [`SimulatedLink`]: pretend AirPods for `--demo` and UI work.
 
+use freakypods_core::Model;
 use freakypods_core::aap::{Session, SimulatedAirPods};
 
 /// Receives everything that happens on the channel. Called from any thread.
 pub type OnEvent = Box<dyn FnMut(LinkEvent) + Send>;
 
 pub enum LinkEvent {
-    /// The channel is open and the opening packets were sent.
-    Up(Box<dyn Link>),
+    /// The channel is open; the link sends the opening packets itself.
+    Up { link: Box<dyn Link>, model: Option<Model> },
     /// There is no channel. It may come back with another `Up`.
     Down(LinkError),
     /// The AirPods sent a packet.
