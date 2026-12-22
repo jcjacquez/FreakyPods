@@ -27,7 +27,9 @@ Needs Windows 10 1803+ with a Bluetooth LE adapter, and Rust (MSVC toolchain).
 | `crates/core` | Platform-independent: proximity-pairing parser, model table, device tracker. Unit-tested. |
 | `crates/app/src/ble.rs` | WinRT `BluetoothLEAdvertisementWatcher` wrapper |
 | `crates/core/src/aap.rs` | AAP packets (noise mode, conversation awareness, battery, ear detection), session state, simulated AirPods. Unit-tested. |
-| `crates/app/src/link.rs` | AAP transport: driver connection (stub until the driver exists) and the simulator |
+| `crates/app/src/link.rs` | AAP transport interface and the simulator |
+| `crates/app/src/driver.rs` | AAP transport through the kernel driver, with reconnect |
+| `driver/` | KMDF driver that bridges an L2CAP channel to a file handle, plus build and install scripts |
 | `crates/core/src/ear.rs` | When removing or returning a bud should pause or resume. Unit-tested. |
 | `crates/app/src/media.rs` | Pauses and resumes Windows media sessions |
 | `crates/app/src/settings.rs` | Saved settings (registry, per user) |
@@ -83,10 +85,46 @@ of mode buttons. Only the modes your model supports are offered. Check marks
 follow what the AirPods confirm, not the click.
 
 Mode changes travel over AAP on an L2CAP channel (PSM `0x1001`). Windows gives
-apps no L2CAP API, so this needs a kernel driver, the same approach MagicPods
-takes with its signed MagicAAP driver. **The FreakyPods driver is not written
-yet**, so in a normal run the controls are shown greyed out with a note.
-`--demo` swaps in simulated AirPods that answer like real ones.
+apps no L2CAP API, so this needs a small kernel driver (`driver/`), the same
+approach MagicPods takes with MagicAAP. Without the driver everything else
+works and the mode controls are greyed out with a note. `--demo` swaps in
+simulated AirPods that answer like real ones.
+
+### Building the driver
+
+Needs Visual Studio Build Tools with C++, the Windows 11 SDK (10.0.26100), and
+Microsoft's [WDK NuGet package](https://www.nuget.org/packages/Microsoft.Windows.WDK.x64/10.0.26100.6584)
+unzipped into `.wdk` (a `.nupkg` is a zip file). No admin rights needed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File driver\build.ps1
+```
+
+### Installing the driver
+
+**Experimental:** mode changes work on AirPods Pro 3 on one Windows 11 PC; other
+models are untested. A bug in a kernel driver can crash Windows, so save your
+work first.
+
+The driver has no Microsoft signature, so Windows only loads it in test mode.
+Test mode lets *any* test-signed driver load, needs Secure Boot off, shows a
+"Test Mode" watermark, and some anti-cheat software refuses to run in it. If you
+use BitLocker, have your recovery key at hand before changing boot settings.
+
+In PowerShell as administrator, turn on test mode, then restart Windows:
+
+```powershell
+bcdedit /set testsigning on
+```
+
+After the restart, again as administrator, from this folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File driver\install.ps1
+```
+
+To undo it, run `driver\uninstall.ps1` the same way, then
+`bcdedit /set testsigning off`, and restart.
 
 Packet layouts follow the reverse-engineering notes in LibrePods'
 `docs/AAP Definitions.md` (GPL-3.0 project; FreakyPods implements the
@@ -99,7 +137,8 @@ documented byte layouts independently and copies no code).
 - [ ] Start with Windows, settings (pin model, RSSI, toast levels), app icon for toasts
 - [x] Phase 2: auto pause/resume on ear removal
 - [x] AAP protocol and noise-control UI (works with `--demo`)
-- [ ] KMDF L2CAP bridge driver, so the controls work on real AirPods (needs test-signing to develop, attestation signing to ship)
+- [x] KMDF L2CAP bridge driver, so the controls work on real AirPods
+- [ ] Microsoft-signed driver, so users don't need test mode
 - [ ] Use AAP's exact 1 % battery and ear detection once connected
 
 ## References

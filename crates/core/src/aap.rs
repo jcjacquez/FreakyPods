@@ -226,7 +226,7 @@ impl Session {
 }
 
 /// A pretend pair of AirPods that answers like the real ones do. Used by the
-/// tests and by `freakypods --demo`, since there is no driver yet.
+/// tests and by `freakypods --demo`.
 #[derive(Debug, Clone)]
 pub struct SimulatedAirPods {
     handshaken: bool,

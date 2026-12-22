@@ -1,0 +1,62 @@
+; FreakyPods L2CAP bridge driver.
+; Attaches to the "AAP Server" service that paired AirPods and Beats expose.
+; It does not touch their audio devices.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %Provider%
+CatalogFile = freakypods.cat
+DriverVer   = 12/21/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+freakypods.sys = 1
+
+[Manufacturer]
+%Provider% = Models,NTamd64.10.0...16299
+
+[Models.NTamd64.10.0...16299]
+%DeviceDesc% = Install, BTHENUM\{74ec2172-0bad-4d01-8f77-997b2be0722a}
+
+[Install.NT]
+CopyFiles = Files
+
+[Files]
+freakypods.sys
+
+[Install.NT.HW]
+AddReg = Security
+
+[Security]
+; Full access for Windows and admins, read/write for the signed-in user.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[Install.NT.Services]
+AddService = FreakyPods, 0x00000002, Service
+
+[Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\freakypods.sys
+
+[Install.NT.Wdf]
+KmdfService = FreakyPods, Kmdf
+
+[Kmdf]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Provider    = "FreakyPods"
+Disk        = "FreakyPods driver"
+DeviceDesc  = "FreakyPods AirPods control channel"
+ServiceDesc = "FreakyPods L2CAP bridge"

@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use freakypods::ble::{ScanEvent, Scanner};
-use freakypods::link::{self, Link, LinkError};
+use freakypods::link::{self, Link, LinkError, LinkEvent};
 use freakypods::media::MediaController;
 use freakypods::popup::{Click, ModeControls, Popup};
-use freakypods::{icon, settings, toast};
+use freakypods::{driver, icon, settings, toast};
 use freakypods_core::aap::{self, NoiseMode, Session};
 use freakypods_core::tracker::TrackerConfig;
 use freakypods_core::{
@@ -24,15 +24,14 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-#[derive(Debug)]
 enum AppEvent {
     Pods(PodsStatus, i16),
     ScannerStopped(String),
     Tick,
     Menu(MenuEvent),
     TrayLeftClick,
-    /// A packet from the AirPods over AAP.
-    Aap(Vec<u8>),
+    /// The AAP channel opened, closed or received a packet.
+    Link(LinkEvent),
 }
 
 struct Ui {
@@ -244,6 +243,7 @@ fn mode_controls(status: Option<&PodsStatus>, session: &Session, link_error: Opt
         current: session.noise_mode,
         disabled_note: link_error.map(|e| match e {
             LinkError::DriverMissing => "Mode control needs the FreakyPods driver.".to_owned(),
+            LinkError::NotConnected => "Connect the AirPods to this PC to change modes.".to_owned(),
             other => format!("Mode control unavailable: {other}"),
         }),
     }
@@ -282,13 +282,18 @@ fn main() {
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
 
     let proxy = event_loop.create_proxy();
-    let on_packet: link::OnPacket = Box::new(move |packet| {
-        let _ = proxy.send_event(AppEvent::Aap(packet));
+    let on_event: link::OnEvent = Box::new(move |event| {
+        let _ = proxy.send_event(AppEvent::Link(event));
     });
-    let mut link = if demo_link { Ok(link::SimulatedLink::connect(on_packet)) } else { link::connect_driver(on_packet) };
-    if let Err(e) = &link {
-        eprintln!("AAP: {e}");
-    }
+    let mut link = if demo_link {
+        link::SimulatedLink::connect(on_event)
+    } else {
+        if !demo {
+            driver::start(on_event);
+        }
+        // Until the driver thread reports otherwise.
+        Err(LinkError::DriverMissing)
+    };
     let mut session = Session::default();
 
     match toast::register().and_then(|()| toast::setting()) {
@@ -372,12 +377,22 @@ fn main() {
                     Ok(p) => popup = Some(p),
                     Err(e) => eprintln!("could not create popup: {e}"),
                 }
-                for packet in Session::opening_packets() {
-                    send(&mut link, packet);
-                }
                 refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
             }
-            Event::UserEvent(AppEvent::Aap(packet)) => {
+            Event::UserEvent(AppEvent::Link(LinkEvent::Up(l))) => {
+                eprintln!("AAP: connected");
+                link = Ok(l);
+                session = Session::default();
+                refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+            }
+            Event::UserEvent(AppEvent::Link(LinkEvent::Down(e))) => {
+                eprintln!("AAP: {e}");
+                // Dropping the old link closes our end of the channel.
+                link = Err(e);
+                session = Session::default();
+                refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+            }
+            Event::UserEvent(AppEvent::Link(LinkEvent::Packet(packet))) => {
                 let (msg, changed) = session.on_packet(&packet);
                 if let Some(m) = &msg {
                     eprintln!("AAP <- {m:?}");
