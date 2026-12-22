@@ -1,7 +1,8 @@
 //! FreakyPods tray app: shows AirPods battery from BLE advertisements.
 //!
 //! `freakypods --demo` replays a scripted sequence instead of scanning
-//! (case opens, buds go in, battery drains) to test the popup and toasts.
+//! (case opens, buds go in, battery drains, one bud comes out and goes back)
+//! to test the popup, toasts and auto-pause. It pauses real media.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::{Arc, Mutex};
@@ -9,12 +10,14 @@ use std::time::{Duration, Instant};
 
 use freakypods::ble::{ScanEvent, Scanner};
 use freakypods::link::{self, Link, LinkError};
+use freakypods::media::MediaController;
 use freakypods::popup::{Click, ModeControls, Popup};
-use freakypods::{icon, toast};
+use freakypods::{icon, settings, toast};
 use freakypods_core::aap::{self, NoiseMode, Session};
 use freakypods_core::tracker::TrackerConfig;
 use freakypods_core::{
-    Battery, LidWatcher, LowBatteryAlert, LowBatteryWatcher, Model, PodsStatus, Tracker, parse_proximity_pairing,
+    Battery, EarWatcher, LidWatcher, LowBatteryAlert, LowBatteryWatcher, Model, PodsStatus, Tracker,
+    parse_proximity_pairing,
 };
 use tao::event::{ElementState, Event, MouseButton as WinMouseButton, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -41,6 +44,7 @@ struct Ui {
     noise: Submenu,
     modes: Vec<(NoiseMode, CheckMenuItem)>,
     conversation: CheckMenuItem,
+    auto_pause: CheckMenuItem,
     open: MenuItem,
     quit: MenuItem,
 }
@@ -62,6 +66,12 @@ impl Ui {
         }
         noise.append(&PredefinedMenuItem::separator()).expect("build noise menu");
         noise.append(&conversation).expect("build noise menu");
+        let auto_pause = CheckMenuItem::new(
+            "Pause when a bud is taken out",
+            true,
+            settings::get_bool(settings::AUTO_PAUSE, true),
+            None,
+        );
         let open = MenuItem::new("Show battery", true, None);
         let quit = MenuItem::new("Quit FreakyPods", true, None);
 
@@ -74,6 +84,7 @@ impl Ui {
             &case,
             &PredefinedMenuItem::separator(),
             &noise,
+            &auto_pause,
             &open,
             &quit,
         ])
@@ -88,7 +99,7 @@ impl Ui {
             .build()
             .expect("create tray icon");
 
-        Ui { tray, title, left, right, case, noise, modes, conversation, open, quit }
+        Ui { tray, title, left, right, case, noise, modes, conversation, auto_pause, open, quit }
     }
 
     /// Sync the Noise control submenu with what we know. Also undoes the
@@ -220,6 +231,9 @@ fn demo_script() -> Vec<(u64, PodsStatus)> {
         (13, worn(30, 40)),
         (16, worn(20, 30)), // toast: 20 %
         (22, worn(10, 20)), // toast: 10 %
+        (26, PodsStatus { left_in_ear: false, ..worn(10, 20) }), // pauses media
+        (31, worn(10, 20)),
+        (33, worn(10, 20)), // resumes it
     ]
 }
 
@@ -338,6 +352,8 @@ fn main() {
     });
     let mut lid = LidWatcher::default();
     let mut low = LowBatteryWatcher::default();
+    let mut ear = EarWatcher::default();
+    let media = MediaController::start();
     let mut ui: Option<Ui> = None;
     let mut popup: Option<Popup> = None;
     let mut scanner = scanner;
@@ -376,7 +392,15 @@ fn main() {
                 }
             }
             Event::UserEvent(AppEvent::Pods(status, rssi)) => {
-                if tracker.observe(status, rssi, Instant::now()) {
+                let now = Instant::now();
+                let changed = tracker.observe(status, rssi, now);
+                // Every advertisement, not just changes: resuming is timed.
+                if let Some(action) = ear.update(tracker.current(), now) {
+                    if ui.as_ref().is_some_and(|ui| ui.auto_pause.is_checked()) {
+                        media.send(action);
+                    }
+                }
+                if changed {
                     let current = tracker.current();
                     if let Some(ui) = &ui {
                         ui.show(current);
@@ -402,6 +426,7 @@ fn main() {
                         p.set_status(None);
                     }
                     lid.update(None);
+                    ear.update(None, Instant::now());
                     refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
                 }
             }
@@ -431,6 +456,11 @@ fn main() {
                         return;
                     } else if let Some((mode, _)) = u.modes.iter().find(|(_, item)| e.id == *item.id()) {
                         send(&mut link, &aap::set_noise_mode(*mode));
+                    } else if e.id == *u.auto_pause.id() {
+                        // Windows has already flipped the check mark.
+                        if let Err(e) = settings::set_bool(settings::AUTO_PAUSE, u.auto_pause.is_checked()) {
+                            eprintln!("could not save setting: {e}");
+                        }
                     } else if e.id == *u.conversation.id() {
                         let on = session.conversation_awareness != Some(true);
                         send(&mut link, &aap::set_conversation_awareness(on));

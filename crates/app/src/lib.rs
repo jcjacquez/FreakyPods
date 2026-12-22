@@ -3,5 +3,7 @@
 pub mod ble;
 pub mod icon;
 pub mod link;
+pub mod media;
 pub mod popup;
+pub mod settings;
 pub mod toast;
