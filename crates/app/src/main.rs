@@ -8,15 +8,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use freakypods::ble::{ScanEvent, Scanner};
-use freakypods::popup::Popup;
+use freakypods::link::{self, Link, LinkError};
+use freakypods::popup::{Click, ModeControls, Popup};
 use freakypods::{icon, toast};
+use freakypods_core::aap::{self, NoiseMode, Session};
 use freakypods_core::tracker::TrackerConfig;
 use freakypods_core::{
     Battery, LidWatcher, LowBatteryAlert, LowBatteryWatcher, Model, PodsStatus, Tracker, parse_proximity_pairing,
 };
-use tao::event::{Event, StartCause, WindowEvent};
+use tao::event::{ElementState, Event, MouseButton as WinMouseButton, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug)]
@@ -26,6 +28,8 @@ enum AppEvent {
     Tick,
     Menu(MenuEvent),
     TrayLeftClick,
+    /// A packet from the AirPods over AAP.
+    Aap(Vec<u8>),
 }
 
 struct Ui {
@@ -34,6 +38,9 @@ struct Ui {
     left: MenuItem,
     right: MenuItem,
     case: MenuItem,
+    noise: Submenu,
+    modes: Vec<(NoiseMode, CheckMenuItem)>,
+    conversation: CheckMenuItem,
     open: MenuItem,
     quit: MenuItem,
 }
@@ -44,6 +51,17 @@ impl Ui {
         let left = MenuItem::new("Left: –", false, None);
         let right = MenuItem::new("Right: –", false, None);
         let case = MenuItem::new("Case: –", false, None);
+        let modes: Vec<(NoiseMode, CheckMenuItem)> = NoiseMode::ALL
+            .into_iter()
+            .map(|m| (m, CheckMenuItem::new(m.label(), false, false, None)))
+            .collect();
+        let conversation = CheckMenuItem::new("Conversation awareness", false, false, None);
+        let noise = Submenu::new("Noise control", false);
+        for (_, item) in &modes {
+            noise.append(item).expect("build noise menu");
+        }
+        noise.append(&PredefinedMenuItem::separator()).expect("build noise menu");
+        noise.append(&conversation).expect("build noise menu");
         let open = MenuItem::new("Show battery", true, None);
         let quit = MenuItem::new("Quit FreakyPods", true, None);
 
@@ -55,6 +73,7 @@ impl Ui {
             &right,
             &case,
             &PredefinedMenuItem::separator(),
+            &noise,
             &open,
             &quit,
         ])
@@ -69,7 +88,27 @@ impl Ui {
             .build()
             .expect("create tray icon");
 
-        Ui { tray, title, left, right, case, open, quit }
+        Ui { tray, title, left, right, case, noise, modes, conversation, open, quit }
+    }
+
+    /// Sync the Noise control submenu with what we know. Also undoes the
+    /// tick a CheckMenuItem gives itself on click until the buds confirm.
+    fn show_modes(&self, model: Option<Model>, session: &Session, link_error: Option<&LinkError>) {
+        let available = model.map(Model::noise_modes).unwrap_or(&[]);
+        let usable = link_error.is_none() && !available.is_empty();
+        self.noise.set_text(match (link_error, model) {
+            (Some(e), _) => format!("Noise control ({e})"),
+            (None, Some(m)) if available.is_empty() => format!("Noise control (not on {})", m.display_name()),
+            _ => "Noise control".to_owned(),
+        });
+        self.noise.set_enabled(usable);
+        for (mode, item) in &self.modes {
+            item.set_enabled(usable && available.contains(mode));
+            item.set_checked(session.noise_mode == Some(*mode));
+        }
+        let ca = model.is_some_and(Model::has_conversation_awareness);
+        self.conversation.set_enabled(usable && ca && session.conversation_awareness.is_some());
+        self.conversation.set_checked(session.conversation_awareness == Some(true));
     }
 
     fn show(&self, status: Option<&PodsStatus>) {
@@ -184,9 +223,59 @@ fn demo_script() -> Vec<(u64, PodsStatus)> {
     ]
 }
 
+fn mode_controls(status: Option<&PodsStatus>, session: &Session, link_error: Option<&LinkError>) -> ModeControls {
+    let available = status.map(|s| s.model.noise_modes().to_vec()).unwrap_or_default();
+    ModeControls {
+        available,
+        current: session.noise_mode,
+        disabled_note: link_error.map(|e| match e {
+            LinkError::DriverMissing => "Mode control needs the FreakyPods driver.".to_owned(),
+            other => format!("Mode control unavailable: {other}"),
+        }),
+    }
+}
+
+/// Push the current noise-control state to both the menu and the popup.
+fn refresh_modes(
+    ui: Option<&Ui>,
+    popup: Option<&mut Popup>,
+    tracker: &Tracker,
+    session: &Session,
+    link: &Result<Box<dyn Link>, LinkError>,
+) {
+    let error = link.as_ref().err();
+    if let Some(ui) = ui {
+        ui.show_modes(tracker.current().map(|s| s.model), session, error);
+    }
+    if let Some(p) = popup {
+        p.set_modes(mode_controls(tracker.current(), session, error));
+    }
+}
+
+fn send(link: &mut Result<Box<dyn Link>, LinkError>, packet: &[u8]) {
+    if let Ok(l) = link {
+        if let Err(e) = l.send(packet) {
+            eprintln!("AAP send failed: {e}");
+        }
+    }
+}
+
 fn main() {
-    let demo = std::env::args().any(|a| a == "--demo");
+    let args: Vec<String> = std::env::args().collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    // `--demo --no-link` shows what users without the driver see.
+    let demo_link = demo && !args.iter().any(|a| a == "--no-link");
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+
+    let proxy = event_loop.create_proxy();
+    let on_packet: link::OnPacket = Box::new(move |packet| {
+        let _ = proxy.send_event(AppEvent::Aap(packet));
+    });
+    let mut link = if demo_link { Ok(link::SimulatedLink::connect(on_packet)) } else { link::connect_driver(on_packet) };
+    if let Err(e) = &link {
+        eprintln!("AAP: {e}");
+    }
+    let mut session = Session::default();
 
     match toast::register().and_then(|()| toast::setting()) {
         Ok(setting) => eprintln!("notifications: {setting:?}"),
@@ -267,6 +356,19 @@ fn main() {
                     Ok(p) => popup = Some(p),
                     Err(e) => eprintln!("could not create popup: {e}"),
                 }
+                for packet in Session::opening_packets() {
+                    send(&mut link, packet);
+                }
+                refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+            }
+            Event::UserEvent(AppEvent::Aap(packet)) => {
+                let (msg, changed) = session.on_packet(&packet);
+                if let Some(m) = &msg {
+                    eprintln!("AAP <- {m:?}");
+                }
+                if changed {
+                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
+                }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if let Some(p) = &mut popup {
@@ -288,6 +390,7 @@ fn main() {
                     if let (Some(s), Some(alert)) = (current, low.update(current)) {
                         low_battery_toast(s, &alert);
                     }
+                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
                 }
             }
             Event::UserEvent(AppEvent::Tick) => {
@@ -299,6 +402,7 @@ fn main() {
                         p.set_status(None);
                     }
                     lid.update(None);
+                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
                 }
             }
             Event::UserEvent(AppEvent::ScannerStopped(reason)) => {
@@ -325,7 +429,14 @@ fn main() {
                         ui.take();
                         *control_flow = ControlFlow::Exit;
                         return;
+                    } else if let Some((mode, _)) = u.modes.iter().find(|(_, item)| e.id == *item.id()) {
+                        send(&mut link, &aap::set_noise_mode(*mode));
+                    } else if e.id == *u.conversation.id() {
+                        let on = session.conversation_awareness != Some(true);
+                        send(&mut link, &aap::set_conversation_awareness(on));
                     }
+                    // Check marks follow what the buds confirm, not the click.
+                    refresh_modes(ui.as_ref(), popup.as_mut(), &tracker, &session, &link);
                 }
             }
             Event::RedrawRequested(id) => {
@@ -337,7 +448,17 @@ fn main() {
                 if let Some(p) = popup.as_mut().filter(|p| p.window_id() == window_id) {
                     match event {
                         WindowEvent::Focused(false) => p.hide(),
-                        WindowEvent::MouseInput { .. } => p.hide(),
+                        WindowEvent::CursorMoved { position, .. } => p.cursor_moved(position),
+                        WindowEvent::MouseInput { state: ElementState::Released, button: WinMouseButton::Left, .. } => {
+                            match p.click() {
+                                Click::Mode(mode) => {
+                                    p.touched();
+                                    send(&mut link, &aap::set_noise_mode(mode));
+                                }
+                                Click::Nothing => p.touched(),
+                                Click::Background => p.hide(),
+                            }
+                        }
                         WindowEvent::CursorEntered { .. } => p.cursor_entered(),
                         WindowEvent::CursorLeft { .. } => p.cursor_left(),
                         // Never let Alt+F4 destroy the popup; just hide it.

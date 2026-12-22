@@ -52,6 +52,26 @@ impl Model {
         matches!(self, Self::AirPodsMax | Self::AirPodsMaxUsbC)
     }
 
+    /// Listening modes the model supports, in the order shown in the UI.
+    /// Models without active noise control return an empty list.
+    pub fn noise_modes(self) -> &'static [crate::aap::NoiseMode] {
+        use crate::aap::NoiseMode::*;
+        match self {
+            Self::AirPodsPro2 | Self::AirPodsPro2UsbC | Self::AirPodsPro3 | Self::AirPods4Anc => {
+                &[Off, NoiseCancellation, Transparency, Adaptive]
+            }
+            Self::AirPodsPro | Self::AirPodsMax | Self::AirPodsMaxUsbC | Self::BeatsFitPro => {
+                &[Off, NoiseCancellation, Transparency]
+            }
+            _ => &[],
+        }
+    }
+
+    /// Whether conversation awareness exists on this model.
+    pub fn has_conversation_awareness(self) -> bool {
+        matches!(self, Self::AirPodsPro2 | Self::AirPodsPro2UsbC | Self::AirPodsPro3 | Self::AirPods4Anc)
+    }
+
     pub fn has_case(self) -> bool {
         !self.is_single_battery()
     }

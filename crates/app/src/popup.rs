@@ -4,24 +4,53 @@
 
 use std::time::{Duration, Instant};
 
+use freakypods_core::aap::NoiseMode;
 use freakypods_core::{Battery, PodsStatus};
 use tao::dpi::{PhysicalPosition, PhysicalSize};
 use tao::event_loop::EventLoopWindowTarget;
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, SHOW_WINDOW_CMD, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    GetCursorPos, IsWindowVisible, SHOW_WINDOW_CMD, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, SystemParametersInfoW,
 };
 use windows::core::w;
 
-/// Logical (96-DPI) size of the popup.
+/// Logical (96-DPI) size of the popup without the mode row.
 const WIDTH: f64 = 300.0;
 const HEIGHT: f64 = 168.0;
 const MARGIN: f64 = 12.0;
+
+/// The listening-mode buttons along the bottom.
+const MODE_ROW_TOP: f32 = 166.0;
+const MODE_ROW_HEIGHT: f32 = 32.0;
+const MODE_ROW_LEFT: f32 = 14.0;
+const MODE_ROW_RIGHT: f32 = 286.0;
+const NOTE_HEIGHT: f32 = 24.0;
+
+/// What the mode buttons show.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModeControls {
+    /// Modes this model supports; empty hides the row.
+    pub available: Vec<NoiseMode>,
+    pub current: Option<NoiseMode>,
+    /// Set when the buttons cannot work, e.g. no driver. Greys them out.
+    pub disabled_note: Option<String>,
+}
+
+/// What a click on the popup landed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    /// An enabled mode button.
+    Mode(NoiseMode),
+    /// The mode row, but nothing to do (disabled, or the current mode).
+    Nothing,
+    /// Anywhere else: dismisses the popup.
+    Background,
+}
 
 /// How long the popup stays up after it is shown or the mouse leaves it.
 pub const SHOW_FOR: Duration = Duration::from_secs(8);
@@ -33,6 +62,9 @@ pub struct Popup {
     hide_at: Option<Instant>,
     hovered: bool,
     hidden_at: Option<Instant>,
+    modes: ModeControls,
+    /// Last cursor position over the popup, in logical pixels.
+    cursor: Option<(f32, f32)>,
 }
 
 impl Popup {
@@ -58,7 +90,101 @@ impl Popup {
             )
         };
 
-        Ok(Popup { window, status: None, hide_at: None, hovered: false, hidden_at: None })
+        Ok(Popup {
+            window,
+            status: None,
+            hide_at: None,
+            hovered: false,
+            hidden_at: None,
+            modes: ModeControls::default(),
+            cursor: None,
+        })
+    }
+
+    fn shows_modes(&self) -> bool {
+        self.status.is_some() && !self.modes.available.is_empty()
+    }
+
+    /// Logical height for the current content.
+    fn height(&self) -> f64 {
+        if !self.shows_modes() {
+            return HEIGHT;
+        }
+        let note = if self.modes.disabled_note.is_some() { NOTE_HEIGHT } else { 0.0 };
+        f64::from(MODE_ROW_TOP + MODE_ROW_HEIGHT + note + 14.0)
+    }
+
+    pub fn set_modes(&mut self, modes: ModeControls) {
+        if self.modes == modes {
+            return;
+        }
+        self.modes = modes;
+        if self.is_visible() {
+            self.place();
+            self.window.request_redraw();
+        }
+    }
+
+    /// Logical rectangles of the mode buttons: (mode, left, top, right, bottom).
+    fn mode_buttons(&self) -> Vec<(NoiseMode, f32, f32, f32, f32)> {
+        if !self.shows_modes() {
+            return Vec::new();
+        }
+        let n = self.modes.available.len() as f32;
+        let gap = 4.0;
+        let w = (MODE_ROW_RIGHT - MODE_ROW_LEFT - gap * (n - 1.0)) / n;
+        self.modes
+            .available
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| {
+                let l = MODE_ROW_LEFT + i as f32 * (w + gap);
+                (m, l, MODE_ROW_TOP, l + w, MODE_ROW_TOP + MODE_ROW_HEIGHT)
+            })
+            .collect()
+    }
+
+    pub fn cursor_moved(&mut self, pos: PhysicalPosition<f64>) {
+        let s = self.window.scale_factor();
+        self.cursor = Some(((pos.x / s) as f32, (pos.y / s) as f32));
+    }
+
+    /// Cursor position now, in logical client pixels. Asks Windows rather
+    /// than trusting the last move event, which never arrives if you click
+    /// without moving after the popup appears under the pointer.
+    fn cursor_now(&self) -> Option<(f32, f32)> {
+        let mut p = POINT::default();
+        let ok = unsafe { GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd(&self.window), &mut p).as_bool() };
+        if !ok {
+            return self.cursor;
+        }
+        let s = self.window.scale_factor() as f32;
+        Some((p.x as f32 / s, p.y as f32 / s))
+    }
+
+    /// Where a left click landed.
+    pub fn click(&self) -> Click {
+        let Some((x, y)) = self.cursor_now() else { return Click::Background };
+        for (m, l, t, r, b) in self.mode_buttons() {
+            if x >= l && x < r && y >= t && y < b {
+                return if self.modes.disabled_note.is_none() && self.modes.current != Some(m) {
+                    Click::Mode(m)
+                } else {
+                    Click::Nothing
+                };
+            }
+        }
+        if self.shows_modes() && y >= MODE_ROW_TOP {
+            return Click::Nothing; // the note under the buttons
+        }
+        Click::Background
+    }
+
+    /// A click counts as interaction: keep the popup up a little longer.
+    pub fn touched(&mut self) {
+        if !self.hovered {
+            self.hide_at = Some(Instant::now() + LINGER_AFTER_LEAVE);
+        }
     }
 
     pub fn window_id(&self) -> tao::window::WindowId {
@@ -83,8 +209,12 @@ impl Popup {
     }
 
     pub fn set_status(&mut self, status: Option<&PodsStatus>) {
+        let had_modes = self.shows_modes();
         self.status = status.cloned();
         if self.is_visible() {
+            if had_modes != self.shows_modes() {
+                self.place();
+            }
             self.window.request_redraw();
         }
     }
@@ -155,7 +285,9 @@ impl Popup {
             return;
         }
         let s = self.window.scale_factor();
-        let size: PhysicalSize<i32> = tao::dpi::LogicalSize::new(WIDTH, HEIGHT).to_physical(s);
+        let logical = tao::dpi::LogicalSize::new(WIDTH, self.height());
+        self.window.set_inner_size(logical);
+        let size: PhysicalSize<i32> = logical.to_physical(s);
         let m = (MARGIN * s) as i32;
         self.window.set_outer_position(PhysicalPosition::new(
             work.right - size.width - m,
@@ -226,6 +358,23 @@ impl Popup {
             };
             c.text(&value, px(210.0), px(y), px(296.0), px(y + 24.0), px(12.0), false, FG);
         }
+
+        let disabled = self.modes.disabled_note.is_some();
+        for (mode, l, t, r, b) in self.mode_buttons() {
+            let selected = self.modes.current == Some(mode);
+            let (bg, fg) = match (selected, disabled) {
+                (true, false) => (ACCENT, rgb(255, 255, 255)),
+                (true, true) => (rgb(50, 60, 80), DIM),
+                (false, false) => (TRACK, FG),
+                (false, true) => (rgb(44, 44, 48), rgb(110, 110, 116)),
+            };
+            c.round_rect(px(l), px(t), px(r), px(b), px(10.0), bg);
+            c.text_centered(mode.short_label(), px(l), px(t), px(r), px(b), px(12.0), selected, fg);
+        }
+        if let (true, Some(note)) = (self.shows_modes(), &self.modes.disabled_note) {
+            let t = MODE_ROW_TOP + MODE_ROW_HEIGHT + 4.0;
+            c.text(note, px(18.0), px(t), px(282.0), px(t + NOTE_HEIGHT), px(11.0), false, DIM);
+        }
         c.end();
     }
 }
@@ -238,6 +387,7 @@ const BG: COLORREF = rgb(32, 32, 36);
 const FG: COLORREF = rgb(240, 240, 240);
 const DIM: COLORREF = rgb(160, 160, 168);
 const TRACK: COLORREF = rgb(60, 60, 66);
+const ACCENT: COLORREF = rgb(10, 120, 230);
 
 fn level_color(b: Battery) -> COLORREF {
     match b.percent {
@@ -298,6 +448,27 @@ impl Canvas {
 
     #[allow(clippy::too_many_arguments)]
     fn text(&mut self, s: &str, l: i32, t: i32, r: i32, b: i32, height: i32, bold: bool, color: COLORREF) {
+        self.text_aligned(s, l, t, r, b, height, bold, color, DT_LEFT);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_centered(&mut self, s: &str, l: i32, t: i32, r: i32, b: i32, height: i32, bold: bool, color: COLORREF) {
+        self.text_aligned(s, l, t, r, b, height, bold, color, DT_CENTER);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_aligned(
+        &mut self,
+        s: &str,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        height: i32,
+        bold: bool,
+        color: COLORREF,
+        align: DRAW_TEXT_FORMAT,
+    ) {
         let mut wide: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let font = CreateFontW(
@@ -323,7 +494,7 @@ impl Canvas {
                 self.mem,
                 &mut wide,
                 &mut rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             SelectObject(self.mem, old);
             let _ = DeleteObject(font.into());

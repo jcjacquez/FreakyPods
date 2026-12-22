@@ -4,6 +4,7 @@
 //! bytes of an Apple (company ID `0x004C`) manufacturer-data section, and we
 //! turn them into a [`PodsStatus`].
 
+pub mod aap;
 pub mod alerts;
 pub mod model;
 pub mod proximity;

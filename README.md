@@ -11,7 +11,8 @@ here only to say which devices this works with.*
 
 ```powershell
 cargo run --release --bin freakypods        # tray app
-cargo run --bin freakypods -- --demo        # scripted popup + low-battery toasts, no AirPods needed
+cargo run --bin freakypods -- --demo        # scripted popup, toasts and simulated noise control
+cargo run --bin freakypods -- --demo --no-link   # same, as seen without the driver
 cargo run --bin freakypods-dump             # raw + parsed advertisements
 cargo run --bin freakypods-dump -- --all    # every Apple Continuity message
 cargo test
@@ -25,6 +26,8 @@ Needs Windows 10 1803+ with a Bluetooth LE adapter, and Rust (MSVC toolchain).
 |---|---|
 | `crates/core` | Platform-independent: proximity-pairing parser, model table, device tracker. Unit-tested. |
 | `crates/app/src/ble.rs` | WinRT `BluetoothLEAdvertisementWatcher` wrapper |
+| `crates/core/src/aap.rs` | AAP packets (noise mode, conversation awareness, battery, ear detection), session state, simulated AirPods. Unit-tested. |
+| `crates/app/src/link.rs` | AAP transport: driver connection (stub until the driver exists) and the simulator |
 | `crates/core/src/alerts.rs` | When to pop up (lid opened) and when to warn (20 %, then 10 %). Unit-tested. |
 | `crates/app/src/main.rs` | Tray icon + menu (tao + tray-icon), event loop, `--demo` |
 | `crates/app/src/popup.rs` | Battery popup window, drawn with GDI |
@@ -54,13 +57,32 @@ encrypted block) needs keys obtained over AAP, which is phase 3.
   `HKCU\Software\Classes\AppUserModelId\FreakyPods.FreakyPods` (no admin).
   If toasts never appear, check Settings → System → Notifications → FreakyPods.
 
+## Noise control
+
+The tray menu has a **Noise control** submenu (Off, Noise Cancellation,
+Transparency, Adaptive, plus Conversation awareness), and the popup has a row
+of mode buttons. Only the modes your model supports are offered. Check marks
+follow what the AirPods confirm, not the click.
+
+Mode changes travel over AAP on an L2CAP channel (PSM `0x1001`). Windows gives
+apps no L2CAP API, so this needs a kernel driver, the same approach MagicPods
+takes with its signed MagicAAP driver. **The FreakyPods driver is not written
+yet**, so in a normal run the controls are shown greyed out with a note.
+`--demo` swaps in simulated AirPods that answer like real ones.
+
+Packet layouts follow the reverse-engineering notes in LibrePods'
+`docs/AAP Definitions.md` (GPL-3.0 project; FreakyPods implements the
+documented byte layouts independently and copies no code).
+
 ## Roadmap
 
 - [x] Phase 1: BLE battery tray
 - [x] Battery popup (tray left-click, or when the case lid opens) and low-battery toasts
 - [ ] Start with Windows, settings (pin model, RSSI, toast levels), app icon for toasts
 - [ ] Phase 2: auto pause/resume on ear removal (`GlobalSystemMediaTransportControlsSessionManager`)
-- [ ] Phase 3: KMDF L2CAP bridge driver + AAP (noise control, conversation awareness, exact battery)
+- [x] AAP protocol and noise-control UI (works with `--demo`)
+- [ ] KMDF L2CAP bridge driver, so the controls work on real AirPods (needs test-signing to develop, attestation signing to ship)
+- [ ] Use AAP's exact 1 % battery and ear detection once connected
 
 ## References
 
